@@ -587,6 +587,8 @@ class ClientLifecycleMixin:
             return False
         singleton_key = str(singleton_now.get("api_key") or "").strip()
         old_key = str(self.api_key or "").strip()
+        if singleton_key and old_key and singleton_key != old_key and self.provider == "openai-codex":
+            return self._adopt_same_account_codex_rotation(singleton_now, old_key)
         if singleton_key and old_key and singleton_key != old_key:
             logger.debug(
                 "%s singleton tokens differ from the active api_key; skipping singleton force-refresh to avoid "
@@ -606,6 +608,42 @@ class ClientLifecycleMixin:
             logger.debug("%s credential refresh returned the same token; refresh likely failed silently", self.provider)
             return False
         return self._adopt_openai_credentials(api_key, base_url, reason=f"{self.provider}_credential_refresh")
+
+    def _adopt_same_account_codex_rotation(self, singleton_now: dict, old_key: str) -> bool:
+        """The store holds a different Codex token than the one in hand: adopt it only when both carry
+        the same ChatGPT principal (a peer process or the root write-through rotated this grant).
+
+        Resolves through the normal path, so an expiring store copy is refreshed under the store lock
+        and a fresh one is reused without spending its single-use refresh token. A different or
+        unprovable principal keeps the no-silent-account-swap guard. The route stays the agent's own.
+        """
+        from agent.credential_pool import _codex_principal_identity
+        from hermes_cli import auth as _auth
+        from hermes_cli.auth_codex import _codex_token_expiry_state
+        from hermes_cli.auth_constants import AuthError
+
+        held = _codex_principal_identity(old_key)
+        stored = _codex_principal_identity(singleton_now.get("api_key"))
+        reason = "unknown_identity" if held is None or stored is None else "different_account"
+        if held is not None and held == stored:
+            try:
+                api_key = str(_auth.resolve_codex_runtime_credentials().get("api_key") or "").strip()
+            except (AuthError, OSError) as exc:  # credential errors, store-lock timeouts, transport
+                api_key, reason = "", f"resolve_failed:{getattr(exc, 'code', None) or type(exc).__name__}"
+            if api_key and api_key != old_key and _codex_principal_identity(api_key) == held:
+                logger.info(
+                    "Codex 401 recovery: provider=openai-codex credential_source=%s expiry_state=%s "
+                    "outcome=adopted_peer_rotation", singleton_now.get("source") or "unknown",
+                    _codex_token_expiry_state(api_key))
+                return self._adopt_openai_credentials(api_key, self.base_url, reason="openai-codex_peer_rotation")
+            if api_key:
+                reason = "no_new_token" if api_key == old_key else "different_account"
+        logger.info(
+            "Codex 401 recovery: provider=openai-codex credential_source=%s held_expiry_state=%s "
+            "store_expiry_state=%s outcome=rejected reason=%s; keeping the current credential (no account "
+            "swap). Re-authenticate this profile if 401s persist.", singleton_now.get("source") or "unknown",
+            _codex_token_expiry_state(old_key), _codex_token_expiry_state(singleton_now.get("api_key")), reason)
+        return False
 
     def _try_refresh_nous_client_credentials(self, *, force: bool = True, require_account: str | None = None) -> bool:
         # Portal serves anthropic/* on the native Messages route, so either client kind may hold the expiring JWT.

@@ -68,6 +68,16 @@ def _codex_access_token_is_expiring(access_token: Any, skew_seconds: int) -> boo
     return isinstance(exp, (int, float)) and float(exp) <= (time.time() + max(0, int(skew_seconds)))
 
 
+def _codex_token_expiry_state(access_token: Any) -> str:
+    """Log-safe expiry label: ``expired`` / ``expiring`` / ``valid``, or ``unknown`` without a JWT ``exp``."""
+    if not isinstance(_decode_jwt_claims(access_token).get("exp"), (int, float)):
+        return "unknown"
+    if _codex_access_token_is_expiring(access_token, 0):
+        return "expired"
+    return "expiring" if _codex_access_token_is_expiring(
+        access_token, CODEX_ACCESS_TOKEN_REFRESH_SKEW_SECONDS) else "valid"
+
+
 def _codex_base_url() -> str:
     return os.getenv("HERMES_CODEX_BASE_URL", "").strip().rstrip("/") or DEFAULT_CODEX_BASE_URL
 
@@ -637,12 +647,10 @@ def resolve_codex_runtime_credentials(
             if imported:
                 data = {"tokens": imported, "last_refresh": imported.get("last_refresh")}
     if data is None:
-        pool_token, pool_base = _pool_codex_credential()
-        if pool_token and force_refresh and not read_only:
-            # Pool-only setup: a forced refresh must rotate the pool entry, not resend its token.
-            from agent.credential_pool import load_pool
-            refreshed = load_pool("openai-codex").try_refresh_matching(api_key_hint=pool_token)
-            pool_token = refreshed.runtime_api_key if refreshed is not None else ""
+        pool_refresh = {
+            "read_only": read_only, "force_refresh": force_refresh,
+            "refresh_if_expiring": refresh_if_expiring, "refresh_skew_seconds": refresh_skew_seconds}
+        pool_token, pool_base, pool_refresh_failed = _usable_pool_codex_credential(**pool_refresh)
         if pool_token:
             # Report the host this row routes to, not the ambient default: a pooled gateway key
             # paired with chatgpt.com leaks to every consumer of this result (#121486).
@@ -657,7 +665,7 @@ def resolve_codex_runtime_credentials(
             if not read_only and _probe_codex_pool_entry_quota_restored(pool_rate_limit):
                 logger.info("Codex quota restored upstream — clearing stale pool cooldown(s).")
                 clear_codex_pool_quota_cooldowns()
-                pool_token, pool_base = _pool_codex_credential()
+                pool_token, pool_base, _ = _usable_pool_codex_credential(**pool_refresh)
                 if pool_token:
                     return _codex_runtime_result(
                         pool_token, source="credential_pool", last_refresh=None,
@@ -665,6 +673,11 @@ def resolve_codex_runtime_credentials(
             reset_at = pool_rate_limit.get("reset_at")
             in_future = isinstance(reset_at, (int, float)) and reset_at > time.time()
             raise _codex_quota_exhausted_error(int(reset_at - time.time()) if in_future else None)
+        if pool_refresh_failed:
+            # Fail closed: resending the expired bearer is a guaranteed 401 ``token_expired``.
+            raise _codex_err(
+                "Codex credential pool token is expired and its refresh did not succeed. Retry "
+                f"shortly; if it persists, run `{_codex_relogin_command()}`.", "codex_pool_refresh_failed")
         if read_error is not None:
             raise read_error
         raise _codex_err(_NO_CREDENTIALS_MSG.format(relogin=_codex_relogin_command()),
@@ -919,27 +932,65 @@ def _pool_entries(auth_store: dict[str, Any], provider_id: str) -> Optional[list
     return entries if isinstance(entries, list) else None
 
 
-def _pool_codex_credential() -> tuple[str, str]:
-    """``(access_token, row base_url)`` of the first pool entry with a non-empty access_token that is
-    not in an exhaustion cooldown window, so the caller routes the token to the host that row belongs
-    to; ``("", "")`` when none is usable.
+def _eligible_pool_codex_row() -> Optional[dict[str, Any]]:
+    """First pool row with a non-empty access_token that the pool itself would not exclude: not DEAD
+    (a rejected refresh grant never re-enters by TTL) and not inside an exhaustion cooldown, whether
+    stamped (``last_error_reset_at``) or the pool's status TTL (a 401 bench carries no stamp).
 
-    Fallback for ``resolve_codex_runtime_credentials`` when the singleton has no creds; reads
-    through ``read_credential_pool`` so a profile inherits the global-root pool (#34143)."""
-    from agent.credential_pool import _parse_absolute_timestamp
+    Reads through ``read_credential_pool`` so a profile inherits the global-root pool (#34143)."""
+    from agent.credential_pool import STATUS_DEAD, PooledCredential, _exhausted_until, _parse_absolute_timestamp
     from hermes_cli.auth import _nonempty_str, read_credential_pool
     try:
-        for entry in _codex_pool_dicts(read_credential_pool("openai-codex")):
-            token = entry.get("access_token")
+        rows = list(_codex_pool_dicts(read_credential_pool("openai-codex")))
+        sole_credential = sum(1 for row in rows if row.get("last_status") != STATUS_DEAD) <= 1
+        now = time.time()
+        for entry in rows:
+            if not _nonempty_str(entry.get("access_token")) or entry.get("last_status") == STATUS_DEAD:
+                continue
             # Same normaliser as ``_codex_pool_rate_limit_status``: a millisecond epoch compared
             # raw reads as far-future here and as elapsed there, hiding a usable entry (#103349).
             reset_at = _parse_absolute_timestamp(entry.get("last_error_reset_at"))
-            in_cooldown = reset_at is not None and reset_at > time.time()
-            if _nonempty_str(token) and not in_cooldown:
-                return token.strip(), _stripped(entry.get("base_url"))
+            benched_until = _exhausted_until(
+                PooledCredential.from_dict("openai-codex", entry), sole_credential=sole_credential)
+            if not any(until is not None and until > now for until in (reset_at, benched_until)):
+                return entry
     except Exception:
         logger.debug("Codex pool fallback lookup failed", exc_info=True)
-    return "", ""
+    return None
+
+
+def _usable_pool_codex_credential(
+    *, read_only: bool, force_refresh: bool, refresh_if_expiring: bool, refresh_skew_seconds: int,
+) -> tuple[str, str, bool]:
+    """``(access_token, row base_url, refresh_failed)`` for the pool fallback.
+
+    A forced or expiring row is rotated through the pool's single-use refresh path (auth-store
+    lock, peer-rotation adoption, write-back to the store that owns the row) and is never served
+    stale. A token without a JWT ``exp`` (an opaque gateway key) has no provable expiry and is
+    served as-is; a read-only caller never refreshes."""
+    entry = _eligible_pool_codex_row()
+    if entry is None:
+        return "", "", False
+    token, base = entry["access_token"].strip(), _stripped(entry.get("base_url"))
+    if read_only:
+        return token, base, False
+    if force_refresh:
+        reason = "forced"
+    elif refresh_if_expiring and _codex_access_token_is_expiring(token, refresh_skew_seconds):
+        reason = "expiring"
+    else:
+        return token, base, False
+    from agent.credential_pool import load_pool
+    refreshed = load_pool("openai-codex").try_refresh_matching(api_key_hint=token)
+    fresh = _stripped(refreshed.runtime_api_key) if refreshed is not None else ""
+    if fresh and fresh != token and not _codex_access_token_is_expiring(fresh, 0):
+        return fresh, base, False
+    logger.info(
+        "Codex pool credential refresh failed: provider=openai-codex credential_source=%s "
+        "credential_id=%s expiry_state=%s refresh_reason=%s outcome=failed",
+        entry.get("source") or "unknown", entry.get("id") or "unknown",
+        _codex_token_expiry_state(token), reason)
+    return "", base, True
 
 
 def _login_openai_codex(args, pconfig: ProviderConfig, *, force_new_login: bool = False) -> None:
